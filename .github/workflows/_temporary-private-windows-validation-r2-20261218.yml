@@ -1,0 +1,86 @@
+name: temporary-private-windows-validation-r2
+
+on:
+  push:
+    branches:
+      - research/private-windows-validation-r2-20261218
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  current-ga-windows:
+    name: ${{ matrix.lane }} exact current GA
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: net10
+            sdk: 10.0.405
+            runtime: 10.0.16
+            tfm: net10.0
+          - lane: net11
+            sdk: 11.0.101
+            runtime: 11.0.1
+            tfm: net11.0
+    env:
+      GATE_BASE: https://87065d2d5ab7ae.app.lhr.life
+      GATE_NONCE: hjV67u5Ji_sjKIVoCAOlcZETKIJjvxLG
+      GATE_AUD: msrc-win-hQ30pY7t8guj7gMv0hpIBwjNIv43WMWSELK9qTC2-Qc
+      BUNDLE_SHA256: 4f6c4c6d60aba01b9bad83678f72c716a85084e2a87b50ba1662629d79601378
+
+    steps:
+      - name: Fetch OIDC-gated source bundle
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $work = Join-Path $env:RUNNER_TEMP "private-validation-${{ matrix.lane }}"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $aud = [Uri]::EscapeDataString($env:GATE_AUD)
+          $tokenResponse = Invoke-RestMethod -Method Get -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }
+          $headers = @{ Authorization = "Bearer $($tokenResponse.value)"; 'X-Lane' = '${{ matrix.lane }}' }
+          $bundle = Join-Path $work 'source.tar.gz'
+          Invoke-WebRequest -Method Get -Uri "$env:GATE_BASE/bundle/$env:GATE_NONCE" -Headers $headers -OutFile $bundle -UseBasicParsing
+          $actual = (Get-FileHash $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:BUNDLE_SHA256) { throw "bundle hash mismatch" }
+          $source = Join-Path $work 'source'
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+          tar -xzf $bundle -C $source
+          "PRIVATE_VALIDATION_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PRIVATE_VALIDATION_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "OIDC-gated source verified for ${{ matrix.lane }}"
+
+      - name: Run isolated loopback matrix and return evidence
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $evidence = Join-Path $env:PRIVATE_VALIDATION_WORK 'evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $runnerLog = Join-Path $evidence 'runner-wrapper.log'
+          & pwsh -NoLogo -NoProfile -File (Join-Path $env:PRIVATE_VALIDATION_SOURCE 'run.ps1') `
+            -Lane '${{ matrix.lane }}' `
+            -Sdk '${{ matrix.sdk }}' `
+            -Runtime '${{ matrix.runtime }}' `
+            -Tfm '${{ matrix.tfm }}' `
+            -EvidenceDir $evidence *> $runnerLog
+          $probeExit = $LASTEXITCODE
+          $zip = Join-Path $env:PRIVATE_VALIDATION_WORK "evidence-${{ matrix.lane }}.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path (Join-Path $evidence '*') -DestinationPath $zip -CompressionLevel Optimal
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $aud = [Uri]::EscapeDataString($env:GATE_AUD)
+          $tokenResponse = Invoke-RestMethod -Method Get -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" }
+          $headers = @{ Authorization = "Bearer $($tokenResponse.value)" }
+          $uploadUri = "$env:GATE_BASE/evidence/${env:GATE_NONCE}?lane=${{ matrix.lane }}"
+          $response = Invoke-WebRequest -Method Post -Uri $uploadUri -Headers $headers -InFile $zip -ContentType 'application/zip' -UseBasicParsing
+          if ($response.StatusCode -ne 200) { throw "evidence upload failed" }
+          Write-Host "Private evidence returned for ${{ matrix.lane }}; SHA256=$zipHash; probeExit=$probeExit"
+          if ($probeExit -ne 0) { throw "private matrix did not pass; evidence was returned for analysis" }
